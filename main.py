@@ -1,119 +1,334 @@
-# -*- coding: utf-8 -*-
-import re, os, threading, tkinter as tk
+import os
+import re
+import sys
+import threading
+import traceback
 from pathlib import Path
-from tkinter import ttk, filedialog, messagebox
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
 import fitz
-from openpyxl import Workbook
-from openpyxl.styles import Font, PatternFill, Alignment
+import pytesseract
+from PIL import Image, ImageEnhance, ImageFilter
 
-TITLE = "Разделитель актов PDF"
-# Шаблон номера на странице, после слова «Акт»
-PATTERN = re.compile(r"(?is)\bакт\b[^\n]{0,180}?(?:№|N\s*о?\.?|номер)?\s*[:№#]?\s*(\d{3,5})\b")
+APP_TITLE = "Разделитель актов PDF — OCR"
+RUS_MONTHS = ("января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря")
+DATE_RE = re.compile(rf"\b\d{{1,2}}\s+(?:{RUS_MONTHS})\s+\d{{4}}\s*(?:г\.?|года)?", re.I)
 
-def page_act_number(page):
-    r = page.rect
-    clip = fitz.Rect(r.x0, r.y0, r.x1, r.y0 + r.height * 0.48)
-    txt = re.sub(r"[ \t]+", " ", page.get_text("text", clip=clip) or "")
-    m = PATTERN.search(txt)
-    return int(m.group(1)) if m else None
 
-def split_pdf(pdf, folder, first=None, last=None, progress=lambda *_: None):
-    src = fitz.open(str(pdf))
-    starts = []
-    for i, page in enumerate(src):
-        n = page_act_number(page)
-        if n is not None and (first is None or n >= first) and (last is None or n <= last):
-            if not starts or starts[-1][1] != n:
-                starts.append((i, n))
-        progress(int((i+1)*50/src.page_count), f"Анализ страниц: {i+1}/{src.page_count}")
-    if not starts:
-        src.close()
-        raise RuntimeError("Начала актов не найдены. Проверьте текстовый слой PDF и формат заголовка.")
-    outdir = Path(folder); outdir.mkdir(parents=True, exist_ok=True)
-    records = []
-    for k, (start, number) in enumerate(starts):
-        end = starts[k+1][0]-1 if k+1 < len(starts) else src.page_count-1
-        doc = fitz.open(); doc.insert_pdf(src, from_page=start, to_page=end)
-        name = f"Акт {number}.pdf"
-        target = outdir/name
-        if target.exists(): target = outdir/f"Акт {number}_стр{start+1}.pdf"
-        doc.save(str(target), garbage=4, deflate=True); doc.close()
-        records.append([number, target.name, start+1, end+1, end-start+1])
-        progress(50+int((k+1)*45/len(starts)), f"Сохранён {target.name}")
-    src.close()
-    wb=Workbook(); ws=wb.active; ws.title="Реестр актов"
-    ws.append(["Номер акта","Имя файла","Страница начала","Страница окончания","Количество страниц"])
-    for row in records: ws.append(row)
-    for c in ws[1]:
-        c.font=Font(bold=True); c.fill=PatternFill("solid", fgColor="D9EAF7")
-        c.alignment=Alignment(horizontal="center", wrap_text=True)
-    for col,w in {"A":15,"B":32,"C":18,"D":20,"E":22}.items(): ws.column_dimensions[col].width=w
-    ws.freeze_panes="A2"; ws.auto_filter.ref=ws.dimensions
-    wb.save(outdir/"Реестр актов.xlsx")
-    with (outdir/"Отчёт.txt").open("w",encoding="utf-8") as f:
-        f.write(f"Исходный файл: {Path(pdf).name}\nСтраниц: {sum(r[4] for r in records)}\nАктов: {len(records)}\n\n")
-        for r in records: f.write(f"{r[1]} — страницы {r[2]}–{r[3]} ({r[4]} стр.)\n")
-        f.write("\nПроверьте границы актов и реестр перед использованием.\n")
-    progress(100,"Готово")
-    return records
+def resource_path(*parts):
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return root.joinpath(*parts)
 
-class App(tk.Tk):
-    def __init__(self):
-        super().__init__(); self.title(TITLE); self.geometry("700x460"); self.minsize(620,420)
-        self.pdf=tk.StringVar(); self.out=tk.StringVar(); self.first=tk.StringVar(); self.last=tk.StringVar()
-        self.status=tk.StringVar(value="Выберите исходный PDF.")
-        self.ui()
-    def ui(self):
-        root=ttk.Frame(self,padding=14); root.pack(fill="both",expand=True)
-        ttk.Label(root,text="Автоматическое разделение актов PDF",font=("Segoe UI",16,"bold")).pack(anchor="w",pady=(0,8))
-        ttk.Label(root,text="Поиск номера акта в верхней части страницы; все страницы до следующего акта сохраняются вместе.",wraplength=660).pack(anchor="w",pady=(0,12))
-        for label,var,cmd in [("Исходный PDF",self.pdf,self.pick_pdf),("Папка результата",self.out,self.pick_out)]:
-            box=ttk.LabelFrame(root,text=label,padding=9); box.pack(fill="x",pady=6)
-            ttk.Entry(box,textvariable=var).pack(side="left",fill="x",expand=True)
-            ttk.Button(box,text="Обзор…",command=cmd).pack(side="left",padx=(8,0))
-        box=ttk.LabelFrame(root,text="Диапазон номеров (необязательно)",padding=9); box.pack(fill="x",pady=6)
-        row=ttk.Frame(box); row.pack(anchor="w")
-        ttk.Label(row,text="С номера:").pack(side="left"); ttk.Entry(row,textvariable=self.first,width=12).pack(side="left",padx=(6,20))
-        ttk.Label(row,text="По номер:").pack(side="left"); ttk.Entry(row,textvariable=self.last,width=12).pack(side="left",padx=6)
-        ttk.Label(box,text="Пустые поля — обработать все найденные акты.",foreground="#555").pack(anchor="w",pady=(5,0))
-        self.bar=ttk.Progressbar(root,maximum=100); self.bar.pack(fill="x",pady=(14,5))
-        ttk.Label(root,textvariable=self.status,wraplength=660).pack(anchor="w")
-        buttons=ttk.Frame(root); buttons.pack(anchor="w",pady=12)
-        self.go=ttk.Button(buttons,text="Разделить PDF",command=self.start); self.go.pack(side="left")
-        ttk.Button(buttons,text="Открыть папку результата",command=self.open_out).pack(side="left",padx=8)
-        ttk.Label(root,text="Подходит для PDF с текстовым слоем. Сканированные страницы без текста требуют OCR. После обработки проверьте Отчёт.txt и выборочно несколько актов.",foreground="#8A4B08",wraplength=660).pack(anchor="w",pady=5)
-    def pick_pdf(self):
-        p=filedialog.askopenfilename(filetypes=[("PDF","*.pdf")])
-        if p:
-            self.pdf.set(p)
-            if not self.out.get(): self.out.set(str(Path(p).with_name(Path(p).stem+"_разделено")))
-    def pick_out(self):
-        p=filedialog.askdirectory()
-        if p:self.out.set(p)
-    def open_out(self):
-        p=self.out.get()
-        if p and Path(p).exists(): os.startfile(p)
-        else: messagebox.showinfo("Папка","Сначала выберите папку результата.")
-    def update_progress(self,v,msg):
-        self.after(0,lambda:self.bar.configure(value=v))
-        self.after(0,lambda:self.status.set(msg))
-    def start(self):
-        p=self.pdf.get().strip(); o=self.out.get().strip()
-        if not Path(p).is_file(): return messagebox.showerror("PDF","Выберите исходный PDF.")
-        if not o: return messagebox.showerror("Папка","Выберите папку результата.")
-        try:
-            a=int(self.first.get()) if self.first.get().strip() else None
-            b=int(self.last.get()) if self.last.get().strip() else None
-            if a is not None and b is not None and a>b: raise ValueError
-        except ValueError: return messagebox.showerror("Диапазон","Введите корректные номера актов.")
-        self.go.configure(state="disabled"); self.bar.configure(value=0)
-        def work():
+
+def configure_tesseract():
+    bundled = resource_path("tesseract", "tesseract.exe")
+    if bundled.exists():
+        pytesseract.pytesseract.tesseract_cmd = str(bundled)
+        tessdata = resource_path("tesseract", "tessdata")
+        if tessdata.exists():
+            os.environ["TESSDATA_PREFIX"] = str(tessdata)
+            return str(tessdata)
+    return None
+
+
+def normalize_ocr(text):
+    text = text.upper().replace("Ё", "Е")
+    text = text.replace("№", " N ")
+    text = re.sub(r"(?<![А-Я])AКT", "АКТ", text)
+    text = re.sub(r"(?<![А-Я])AKT", "АКТ", text)
+    text = text.replace("O", "О")
+    return text
+
+
+def extract_act_number(text):
+    t = normalize_ocr(text)
+    patterns = [
+        r"А\s*К\s*Т\s*(?:N|NO|NО|О|0)?\s*[-:#]?\s*(\d{1,6})",
+        r"АКТ\s*#?\s*(\d{1,6})",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, t)
+        if m:
             try:
-                result=split_pdf(p,o,a,b,self.update_progress)
-                self.after(0,lambda:messagebox.showinfo("Готово",f"Создано актов: {len(result)}\nПапка: {o}\nПроверьте реестр и отчёт."))
-            except Exception as e: self.after(0,lambda:messagebox.showerror("Ошибка",str(e)))
-            finally:self.after(0,lambda:self.go.configure(state="normal"))
-        threading.Thread(target=work,daemon=True).start()
+                return int(m.group(1))
+            except ValueError:
+                pass
+    return None
 
-if __name__=="__main__":
-    App().mainloop()
+
+def clean_ocr_line(line):
+    line = re.sub(r"\s+", " ", line).strip(" \t-–—|:;,._")
+    return line
+
+
+def extract_title(text):
+    lines = [clean_ocr_line(x) for x in text.replace("\x0c", "\n").splitlines()]
+    lines = [x for x in lines if x]
+    act_idx = None
+    for i, line in enumerate(lines):
+        if extract_act_number(line) is not None:
+            act_idx = i
+            break
+    if act_idx is None:
+        return ""
+    title_parts = []
+    stop_re = re.compile(r"^(?:ОБЪЕКТ\b|ОБЪЕКТ:|Г\.?\s*[А-ЯЁ]|КОМИССИЯ\b|МЕСТО\s+УСТАНОВКИ)", re.I)
+    for line in lines[act_idx + 1:]:
+        if stop_re.search(line.upper()):
+            break
+        if DATE_RE.search(line):
+            break
+        # Ignore likely OCR fragments or a repeated act heading.
+        if extract_act_number(line) is not None:
+            continue
+        if len(line) >= 8:
+            title_parts.append(line)
+        if len(" ".join(title_parts)) >= 240:
+            break
+    return clean_ocr_line(" ".join(title_parts))
+
+
+def extract_act_date(text):
+    match = DATE_RE.search(text.replace("\n", " "))
+    return clean_ocr_line(match.group(0)) if match else ""
+
+
+def ocr_page(page, tessdata_dir=None):
+    # Scan a larger upper area: act title and date may sit below the act number.
+    rect = page.rect
+    clip = fitz.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + rect.height * 0.46)
+    pix = page.get_pixmap(matrix=fitz.Matrix(3, 3), clip=clip, alpha=False)
+    img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+    img = ImageEnhance.Contrast(img).enhance(1.7)
+    img = ImageEnhance.Sharpness(img).enhance(1.5)
+    img = img.filter(ImageFilter.MedianFilter(size=3))
+    config = "--oem 1 --psm 6"
+    if tessdata_dir:
+        config += f' --tessdata-dir "{tessdata_dir}"'
+    try:
+        text = pytesseract.image_to_string(img, lang="rus+eng", config=config)
+    except Exception:
+        text = pytesseract.image_to_string(img, lang="rus", config=config)
+    return extract_act_number(text), extract_title(text), extract_act_date(text), text
+
+
+def safe_filename_part(value):
+    value = re.sub(r"[\\/:*?\"<>|]+", "", value.strip())
+    value = re.sub(r"\s+", "_", value)
+    value = re.sub(r"_+", "_", value).strip("._ ")
+    return value or "Без_наименования"
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("790x590")
+        self.root.minsize(700, 540)
+        self.pdf_path = tk.StringVar()
+        self.output_dir = tk.StringVar()
+        self.prefix = tk.StringVar(value="12")
+        self.from_num = tk.StringVar()
+        self.to_num = tk.StringVar()
+        self.document_name = tk.StringVar(value="Технической_эксплуатацию")
+        self.status = tk.StringVar(value="Выберите PDF-файл со сканами актов.")
+        self.progress = tk.DoubleVar(value=0)
+        self.running = False
+        self._build()
+
+    def _build(self):
+        frm = ttk.Frame(self.root, padding=14)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, text="PDF-файл:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(frm, textvariable=self.pdf_path).grid(row=1, column=0, sticky="ew")
+        ttk.Button(frm, text="Выбрать PDF", command=self.pick_pdf).grid(row=1, column=1, padx=6)
+        ttk.Label(frm, text="Папка для результатов:").grid(row=2, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(frm, textvariable=self.output_dir).grid(row=3, column=0, sticky="ew")
+        ttk.Button(frm, text="Выбрать папку", command=self.pick_output).grid(row=3, column=1, padx=6)
+
+        naming = ttk.LabelFrame(frm, text="Формирование названия файлов", padding=10)
+        naming.grid(row=4, column=0, columnspan=2, sticky="ew", pady=10)
+        ttk.Label(naming, text="Первоначальный номер файла:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(naming, textvariable=self.prefix, width=16).grid(row=0, column=1, padx=6, sticky="w")
+        ttk.Label(naming, text="Наименование:").grid(row=1, column=0, sticky="w", pady=(8, 0))
+        ttk.Entry(naming, textvariable=self.document_name, width=42).grid(row=1, column=1, columnspan=3, padx=6, sticky="ew", pady=(8, 0))
+        ttk.Label(naming, text="Шаблон: первоначальный номер_№номер акта_Наименование.pdf",
+                  foreground="#555555").grid(row=2, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Label(naming, text="Пример: 12_№8_Технической_эксплуатацию.pdf",
+                  foreground="#555555").grid(row=3, column=0, columnspan=4, sticky="w")
+
+        rangebox = ttk.LabelFrame(frm, text="Диапазон номеров актов", padding=10)
+        rangebox.grid(row=5, column=0, columnspan=2, sticky="ew", pady=4)
+        ttk.Label(rangebox, text="С номера:").grid(row=0, column=0, sticky="w")
+        ttk.Entry(rangebox, textvariable=self.from_num, width=14).grid(row=0, column=1, padx=6)
+        ttk.Label(rangebox, text="По номер:").grid(row=0, column=2, padx=(18, 0))
+        ttk.Entry(rangebox, textvariable=self.to_num, width=14).grid(row=0, column=3, padx=6)
+        ttk.Label(rangebox, text="Укажите оба номера или оставьте оба поля пустыми.").grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(8, 0))
+
+        self.btn = ttk.Button(frm, text="Анализировать и разделить PDF", command=self.start)
+        self.btn.grid(row=6, column=0, sticky="w", pady=10)
+        ttk.Button(frm, text="Открыть папку результата", command=self.open_output).grid(row=6, column=1, sticky="e")
+        ttk.Progressbar(frm, variable=self.progress, maximum=100).grid(row=7, column=0, columnspan=2, sticky="ew", pady=8)
+        ttk.Label(frm, textvariable=self.status, wraplength=740).grid(row=8, column=0, columnspan=2, sticky="w")
+        ttk.Label(frm, text="Реестр Excel: номер акта, заголовок из акта, дата акта и количество листов. "
+                            "Проверьте распознанные данные перед использованием.", wraplength=740).grid(
+            row=9, column=0, columnspan=2, sticky="w", pady=12)
+        frm.columnconfigure(0, weight=1)
+        naming.columnconfigure(1, weight=1)
+
+    def pick_pdf(self):
+        p = filedialog.askopenfilename(filetypes=[("PDF", "*.pdf")])
+        if p:
+            self.pdf_path.set(p)
+            if not self.output_dir.get():
+                self.output_dir.set(str(Path(p).parent / (Path(p).stem + "_акты")))
+
+    def pick_output(self):
+        p = filedialog.askdirectory()
+        if p:
+            self.output_dir.set(p)
+
+    def open_output(self):
+        p = self.output_dir.get().strip()
+        if p and Path(p).exists():
+            os.startfile(p)
+        else:
+            messagebox.showinfo("Папка результатов", "Папка ещё не создана. Сначала выполните разделение.")
+
+    def start(self):
+        if self.running:
+            return
+        if not self.pdf_path.get() or not Path(self.pdf_path.get()).is_file():
+            messagebox.showerror("Нет PDF", "Выберите исходный PDF-файл.")
+            return
+        if not self.output_dir.get():
+            messagebox.showerror("Нет папки", "Выберите папку для результатов.")
+            return
+        if not self.prefix.get().strip():
+            messagebox.showerror("Нет номера", "Заполните первоначальный номер файла.")
+            return
+        if not self.document_name.get().strip():
+            messagebox.showerror("Нет наименования", "Заполните наименование для названий файлов.")
+            return
+        try:
+            lo = int(self.from_num.get()) if self.from_num.get().strip() else None
+            hi = int(self.to_num.get()) if self.to_num.get().strip() else None
+            if (lo is None) != (hi is None) or (lo is not None and lo > hi):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Диапазон", "Укажите оба номера актов целыми числами; начальный номер не должен превышать конечный.")
+            return
+        self.running = True
+        self.btn.config(state="disabled")
+        self.progress.set(0)
+        threading.Thread(target=self.worker, daemon=True).start()
+
+    def update_ui(self, value=None, status=None):
+        def apply():
+            if value is not None:
+                self.progress.set(value)
+            if status is not None:
+                self.status.set(status)
+        self.root.after(0, apply)
+
+    def finish(self):
+        self.root.after(0, lambda: (setattr(self, "running", False), self.btn.config(state="normal")))
+
+    def worker(self):
+        doc = None
+        try:
+            tessdata = configure_tesseract()
+            pytesseract.get_tesseract_version()
+            src = Path(self.pdf_path.get())
+            out = Path(self.output_dir.get())
+            out.mkdir(parents=True, exist_ok=True)
+            log_lines = []
+            doc = fitz.open(src)
+            starts = []
+            total = len(doc)
+            for i, page in enumerate(doc):
+                self.update_ui(45 * (i + 1) / total, f"OCR: анализ страниц {i+1}/{total}…")
+                num, title, act_date, raw = ocr_page(page, tessdata)
+                if num is not None:
+                    starts.append({"page": i, "number": num, "title": title, "date": act_date})
+                    log_lines.append(f"Страница {i+1}: акт №{num}; заголовок: {title or '[не распознан]'}; дата: {act_date or '[не распознана]'}")
+            if not starts:
+                raise RuntimeError("OCR не нашёл заголовки актов. Проверьте качество скана и верхнюю часть первой страницы.")
+
+            lo = int(self.from_num.get()) if self.from_num.get().strip() else None
+            hi = int(self.to_num.get()) if self.to_num.get().strip() else None
+            chosen = []
+            for j, item in enumerate(starts):
+                end_page = starts[j + 1]["page"] - 1 if j + 1 < len(starts) else total - 1
+                number = item["number"]
+                if lo is None or lo <= number <= hi:
+                    chosen.append((item, end_page))
+            if not chosen:
+                raise RuntimeError("Заголовки распознаны, но в заданном диапазоне актов нет.")
+
+            import openpyxl
+            from openpyxl.styles import Font, PatternFill, Alignment
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = "Реестр актов"
+            ws.append(["Номер", "Заголовок из акта", "Дата акта", "Количество листов"])
+            for c in ws[1]:
+                c.font = Font(bold=True, color="FFFFFF")
+                c.fill = PatternFill("solid", fgColor="1F4E78")
+                c.alignment = Alignment(wrap_text=True, vertical="center")
+
+            prefix = safe_filename_part(self.prefix.get())
+            name = safe_filename_part(self.document_name.get())
+            used_names = set()
+            for idx, (item, end_page) in enumerate(chosen):
+                number = item["number"]
+                start_page = item["page"]
+                page_count = end_page - start_page + 1
+                outname = f"{prefix}_№{number}_{name}.pdf"
+                if outname.casefold() in used_names:
+                    outname = f"{prefix}_№{number}_стр{start_page+1}_{name}.pdf"
+                used_names.add(outname.casefold())
+                self.update_ui(45 + 55 * (idx + 1) / len(chosen),
+                               f"Сохранение акта №{number} ({idx+1}/{len(chosen)}), листов: {page_count}…")
+                target = out / outname
+                newdoc = fitz.open()
+                newdoc.insert_pdf(doc, from_page=start_page, to_page=end_page)
+                newdoc.save(target, garbage=4, deflate=True)
+                newdoc.close()
+                ws.append([number, item["title"], item["date"], page_count])
+
+            for col, width in zip("ABCD", [14, 70, 24, 20]):
+                ws.column_dimensions[col].width = width
+            ws.freeze_panes = "A2"
+            ws.auto_filter.ref = ws.dimensions
+            for row in ws.iter_rows(min_row=2):
+                for cell in row:
+                    cell.alignment = Alignment(vertical="top", wrap_text=True)
+            wb.save(out / "Реестр_актов.xlsx")
+            (out / "Отчёт_OCR.txt").write_text(
+                f"Исходный файл: {src}\nСтраниц в исходном PDF: {total}\nНайдено начал актов: {len(starts)}\n"
+                f"Сохранено актов: {len(chosen)}\nПрефикс имени файла: {prefix}\nНаименование: {name}\n\n" + "\n".join(log_lines),
+                encoding="utf-8")
+            self.update_ui(100, f"Готово! Сохранено актов: {len(chosen)}. Папка: {out}")
+            self.root.after(0, lambda: messagebox.showinfo("Готово", f"Сохранено актов: {len(chosen)}\nРеестр: Реестр_актов.xlsx\nПапка: {out}"))
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}"
+            try:
+                Path(self.output_dir.get() or ".").mkdir(parents=True, exist_ok=True)
+                (Path(self.output_dir.get() or ".") / "Отчёт об ошибке.txt").write_text(err, encoding="utf-8")
+            except Exception:
+                pass
+            self.update_ui(status=f"Ошибка: {e}")
+            self.root.after(0, lambda msg=str(e): messagebox.showerror("Ошибка", msg))
+        finally:
+            if doc is not None:
+                doc.close()
+            self.finish()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
