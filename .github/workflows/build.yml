@@ -6,6 +6,7 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -15,16 +16,29 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Tesseract OCR with Russian language
+      - name: Install Tesseract and Russian language
         shell: powershell
         run: |
-          choco install tesseract --yes --no-progress --params "/Languages:rus"
-          if (!(Test-Path "C:\Program Files\Tesseract-OCR\tesseract.exe")) {
-            throw "Tesseract executable was not found"
+          choco install tesseract --yes --no-progress
+
+          $tess = "C:\Program Files\Tesseract-OCR"
+          $data = "$tess\tessdata"
+
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+
+          Invoke-WebRequest `
+            -Uri "https://github.com/tesseract-ocr/tessdata_fast/raw/main/rus.traineddata" `
+            -OutFile "$data\rus.traineddata"
+
+          if (!(Test-Path "$tess\tesseract.exe")) {
+            throw "Tesseract executable not found"
           }
-          if (!(Test-Path "C:\Program Files\Tesseract-OCR\tessdata\rus.traineddata")) {
-            throw "Russian OCR language data was not found"
+
+          if (!(Test-Path "$data\rus.traineddata")) {
+            throw "Russian language file not found"
           }
+
+          Write-Host "Russian OCR language installed successfully"
 
       - name: Install Python dependencies
         run: |
