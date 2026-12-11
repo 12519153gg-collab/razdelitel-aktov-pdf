@@ -1,0 +1,74 @@
+name: Build Windows EXE with OCR
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Tesseract and language data
+        shell: powershell
+        run: |
+          choco install tesseract --yes --no-progress
+
+          $tess = "C:\Program Files\Tesseract-OCR"
+          $data = "$tess\tessdata"
+          New-Item -ItemType Directory -Force -Path $data | Out-Null
+
+          Invoke-WebRequest `
+            -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/rus.traineddata" `
+            -OutFile "$data\rus.traineddata"
+
+          Invoke-WebRequest `
+            -Uri "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata" `
+            -OutFile "$data\eng.traineddata"
+
+          if (!(Test-Path "$tess\tesseract.exe")) {
+            throw "Tesseract executable not found: $tess\tesseract.exe"
+          }
+
+          foreach ($lang in @("rus", "eng")) {
+            $file = "$data\$lang.traineddata"
+            if (!(Test-Path $file)) {
+              throw "Language file not found: $file"
+            }
+            $size = (Get-Item $file).Length
+            if ($size -lt 1000000) {
+              throw "Language file seems incomplete: $file ($size bytes)"
+            }
+            Write-Host "$lang model installed: $size bytes"
+          }
+
+          & "$tess\tesseract.exe" --list-langs --tessdata-dir $data
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller
+
+      - name: Build standalone EXE
+        shell: powershell
+        run: |
+          $tess = "C:\Program Files\Tesseract-OCR"
+          python -m PyInstaller --noconfirm --clean --onefile --windowed `
+            --name "Разделитель актов PDF OCR" `
+            --add-data "$tess;tesseract" `
+            main.py
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: ActSplitter-OCR-Windows
+          path: dist/*.exe
+          if-no-files-found: error
